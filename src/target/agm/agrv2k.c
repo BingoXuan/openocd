@@ -98,6 +98,25 @@ static int agrv2k_ap_write_many(void *ctx, uint32_t reg,
 	return ret;
 }
 
+static int agrv2k_ap_transfer_many(void *ctx, struct agrv2k_dm_transfer *transfers,
+		unsigned int count)
+{
+	struct agrv2k_common *common = ctx;
+	int queued = ERROR_OK;
+	for (unsigned int i = 0; i < count && queued == ERROR_OK; ++i) {
+		target_addr_t address = (target_addr_t)common->target->dbgbase + 4ULL * transfers[i].reg;
+		queued = transfers[i].write ? mem_ap_write_u32(common->ap, address, transfers[i].value) :
+			mem_ap_read_u32(common->ap, address, &transfers[i].value);
+	}
+	/* Complete outstanding reads even when queueing fails. */
+	int ret = dap_run(common->ap->dap);
+	if (queued != ERROR_OK)
+		ret = queued;
+	if (ret != ERROR_OK)
+		common->last_io_error = ret;
+	return ret;
+}
+
 static void agrv2k_sleep_ms(void *ctx, unsigned int ms)
 {
 	alive_sleep(ms);
@@ -183,6 +202,7 @@ static int agrv2k_create(struct target *target)
 		.now_ms = agrv2k_now_ms, .sleep_ms = agrv2k_sleep_ms, .ctx = common,
 		.read_many = agrv2k_ap_read_many,
 		.write_many = agrv2k_ap_write_many,
+		.transfer_many = agrv2k_ap_transfer_many,
 	};
 	common->dm.timeout_ms = 1000;
 	common->cache.name = "agrv2k-rv32";
@@ -406,16 +426,17 @@ static int agrv2k_restore_algorithm(struct target *target)
 	/* A failed resume may have issued RESUMEREQ before losing the link.
 	 * Never trust the cached state before restoring registers or SRAM. */
 	int halted = agrv2k_halt(target);
-	if (halted != ERROR_OK) {
+	if (halted != ERROR_OK || target->state != TARGET_HALTED) {
 		target->state = TARGET_UNKNOWN;
 		LOG_TARGET_ERROR(target, "Cannot halt SRAM algorithm; reset and reconnect required");
-		return halted;
+		return halted != ERROR_OK ? halted : ERROR_TARGET_NOT_HALTED;
 	}
-	int result = AGRV2K_DM_OK;
-	for (unsigned int i = 1; i < 32; ++i) {
-		int ret = agrv2k_dm_reg_write(&common->dm, AGRV2K_GPR_BASE + i, common->saved_gpr[i]);
-		if (result == AGRV2K_DM_OK)
-			result = ret;
+	int result = agrv2k_dm_gpr_write(&common->dm, UINT32_MAX, common->saved_gpr);
+	if (result != AGRV2K_DM_OK) {
+		/* Best-effort recovery of saved context after a partial I/O failure;
+		 * retain the original error even if individual restores succeed. */
+		for (unsigned int i = 1; i < 32; ++i)
+			agrv2k_dm_reg_write(&common->dm, AGRV2K_GPR_BASE + i, common->saved_gpr[i]);
 	}
 	const uint32_t regs[] = {AGRV2K_CSR_DPC, AGRV2K_CSR_DCSR, 0x300};
 	const uint32_t values[] = {common->saved_pc, common->saved_dcsr, common->saved_mstatus};
@@ -438,33 +459,42 @@ static int agrv2k_start_algorithm(struct target *target,
 		target_addr_t entry_point, target_addr_t exit_point, void *arch_info)
 {
 	struct agrv2k_common *common = target->arch_info;
-	if (target->state != TARGET_HALTED)
-		return ERROR_TARGET_NOT_HALTED;
-	if (common->algorithm_active || entry_point < 0x20000000 || entry_point >= 0x20020000 ||
-		(entry_point & 1) || exit_point > UINT32_MAX || num_mem_params < 0 || num_reg_params < 0)
+	if (common->algorithm_active)
 		return ERROR_COMMAND_ARGUMENT_INVALID;
+	int error = ERROR_TARGET_NOT_HALTED;
+	if (target->state != TARGET_HALTED)
+		goto not_started;
+	error = ERROR_COMMAND_ARGUMENT_INVALID;
+	if (entry_point < 0x20000000 || entry_point >= 0x20020000 ||
+		(entry_point & 1) || exit_point > UINT32_MAX || num_mem_params < 0 || num_reg_params < 0)
+		goto not_started;
+	uint32_t reg_values[32], reg_mask = 0;
 	for (int i = 0; i < num_reg_params; ++i) {
-		if (!agrv2k_algorithm_reg(target, &reg_params[i]))
-			return ERROR_COMMAND_ARGUMENT_INVALID;
+		const struct reg *reg = agrv2k_algorithm_reg(target, &reg_params[i]);
+		if (!reg)
+			goto not_started;
+		if (reg_params[i].direction != PARAM_IN) {
+			reg_values[reg->number] = buf_get_u32(reg_params[i].value, 0, 32);
+			reg_mask |= UINT32_C(1) << reg->number;
+		}
 	}
 	for (int i = 0; i < num_mem_params; ++i) {
 		if (!agrv2k_direction_valid(mem_params[i].direction))
-			return ERROR_COMMAND_ARGUMENT_INVALID;
+			goto not_started;
 	}
 	/* Save every GPR, not just argument registers: loaders may use temporaries
 	 * without exposing those as arguments. Never borrow the application's stack. */
-	for (unsigned int i = 1; i < 32; ++i) {
-		int ret = agrv2k_dm_reg_read(&common->dm, AGRV2K_GPR_BASE + i, &common->saved_gpr[i]);
-		if (ret != AGRV2K_DM_OK)
-			return agrv2k_result(common, ret);
-	}
-	int ret = agrv2k_dm_reg_read(&common->dm, AGRV2K_CSR_DPC, &common->saved_pc);
+	int ret = agrv2k_dm_gpr_read(&common->dm, UINT32_MAX, common->saved_gpr);
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_read(&common->dm, AGRV2K_CSR_DPC, &common->saved_pc);
 	if (ret == AGRV2K_DM_OK)
 		ret = agrv2k_dm_reg_read(&common->dm, AGRV2K_CSR_DCSR, &common->saved_dcsr);
 	if (ret == AGRV2K_DM_OK)
 		ret = agrv2k_dm_reg_read(&common->dm, 0x300, &common->saved_mstatus);
-	if (ret != AGRV2K_DM_OK)
-		return agrv2k_result(common, ret);
+	if (ret != AGRV2K_DM_OK) {
+		error = agrv2k_result(common, ret);
+		goto not_started;
+	}
 	common->algorithm_active = true;
 	ret = agrv2k_result(common, agrv2k_dm_reg_write(&common->dm, 0x300,
 		common->saved_mstatus & ~UINT32_C(0xb)));
@@ -472,12 +502,8 @@ static int agrv2k_start_algorithm(struct target *target,
 		if (mem_params[i].direction != PARAM_IN)
 			ret = target_write_buffer(target, mem_params[i].address, mem_params[i].size, mem_params[i].value);
 	}
-	for (int i = 0; ret == ERROR_OK && i < num_reg_params; ++i) {
-		if (reg_params[i].direction != PARAM_IN) {
-			struct reg *reg = agrv2k_algorithm_reg(target, &reg_params[i]);
-			ret = reg->type->set(reg, reg_params[i].value);
-		}
-	}
+	if (ret == ERROR_OK)
+		ret = agrv2k_result(common, agrv2k_dm_gpr_write(&common->dm, reg_mask, reg_values));
 	if (ret == ERROR_OK)
 		ret = agrv2k_resume(target, false, entry_point, false, true);
 	if (ret != ERROR_OK) {
@@ -486,6 +512,11 @@ static int agrv2k_start_algorithm(struct target *target,
 			return cleanup;
 	}
 	return ret;
+not_started:
+	/* The common launcher sets this flag before calling the target. No hart
+	 * state has changed here, so the FIFO service has nothing to join. */
+	target->running_alg = false;
+	return error;
 }
 
 static int agrv2k_wait_algorithm(struct target *target,
@@ -517,16 +548,22 @@ static int agrv2k_wait_algorithm(struct target *target,
 			ret = ERROR_TARGET_ALGO_EXIT;
 		}
 	}
+	uint32_t reg_values[32], reg_mask = 0;
 	for (int i = 0; ret == ERROR_OK && i < num_reg_params; ++i) {
 		if (reg_params[i].direction != PARAM_OUT) {
-			struct reg *reg = agrv2k_algorithm_reg(target, &reg_params[i]);
+			const struct reg *reg = agrv2k_algorithm_reg(target, &reg_params[i]);
 			if (!reg)
 				ret = ERROR_COMMAND_ARGUMENT_INVALID;
-			else {
-				ret = reg->type->get(reg);
-				if (ret == ERROR_OK)
-					buf_cpy(reg->value, reg_params[i].value, 32);
-			}
+			else
+				reg_mask |= UINT32_C(1) << reg->number;
+		}
+	}
+	if (ret == ERROR_OK)
+		ret = agrv2k_result(common, agrv2k_dm_gpr_read(&common->dm, reg_mask, reg_values));
+	for (int i = 0; ret == ERROR_OK && i < num_reg_params; ++i) {
+		if (reg_params[i].direction != PARAM_OUT) {
+			const struct reg *reg = agrv2k_algorithm_reg(target, &reg_params[i]);
+			buf_set_u32(reg_params[i].value, 0, 32, reg_values[reg->number]);
 		}
 	}
 	for (int i = 0; ret == ERROR_OK && i < num_mem_params; ++i) {

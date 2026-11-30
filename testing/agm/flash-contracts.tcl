@@ -30,10 +30,10 @@ proc sleep {duration} { global mock_time; incr mock_time $duration }
 proc targets {name} {}
 proc agrv2k.cpu {operation} { global mock_state; return $mock_state }
 proc verify_image {filename address type} { global verified; incr verified }
-proc flash {operation filename address type} {
+proc flash {operation args} {
 	global flash_calls mock_flash_error
 	if {$mock_flash_error} { error "injected native loader failure" }
-	lappend flash_calls [list $operation $filename $address $type]
+	lappend flash_calls [linsert $args 0 $operation]
 }
 proc read_memory {address width count} {
 	global regs mock_unlock_read_error key_state
@@ -83,12 +83,19 @@ assert_equal [llength $writes] 0 "Running target must not unlock flash"
 set mock_state halted
 
 set mock_unlock_read_error 1
-assert_equal [catch {agrv2k_flash_erase 0x800e5000 4096}] 1 "Unlock read failure must propagate"
+assert_equal [catch {agrv2k_flash_prepare}] 1 "Legacy prepare read failure must propagate"
 assert_equal [expr {$regs(1073745936) & 128}] 128 "Unlock read failure must attempt relock"
 
+set writes {}
 agrv2k_flash_erase 0x800e5000 4096
-assert_equal [expr {$regs(1073745936) & 128}] 128 "Erase must relock controller"
-assert_equal $regs(1073745940) [expr {0x800e5000}] "Erase sector address"
+assert_equal [lindex $flash_calls 0] [list erase_address [expr {0x800e5000}] 4096] "Native erase arguments"
+assert_equal [llength $writes] 0 "No host-side per-sector Flash commands"
+set mock_flash_error 1
+assert_equal [catch {agrv2k_flash_erase 0x800e5000 4096}] 1 "Native erase error must propagate"
+assert_equal [llength $flash_calls] 1 "Failed erase must not be replayed"
+assert_equal [llength $writes] 0 "Failed erase must not fall back to host commands"
+set mock_flash_error 0
+set flash_calls {}
 
 set image [file join $temp test.bin]
 set file [open $image wb]

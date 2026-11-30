@@ -4,17 +4,19 @@ CC = $(CROSS_COMPILE)gcc
 OBJCOPY = $(CROSS_COMPILE)objcopy
 BIN2C = ../../../../src/helper/bin2char.sh
 
-all: agrv2k.inc
+all: agrv2k.inc agrv2k_erase.inc
 
-agrv2k.elf: agrv2k.S loader.ld
+.SECONDARY:
+
+%.elf: %.S loader.ld
 	$(CC) -march=rv32i -mabi=ilp32 -nostdlib -nostartfiles -Wl,-T,loader.ld -Wl,--no-relax $< -o $@
 
-agrv2k.bin: agrv2k.elf
+%.bin: %.elf
 	$(OBJCOPY) -O binary -j .text $< $@
 
-agrv2k.inc: agrv2k.bin
+%.inc: %.bin
 	$(BIN2C) < $< > $@
 
 .PHONY: clean
 clean:
-	rm -f agrv2k.elf agrv2k.bin
+	rm -f agrv2k.elf agrv2k.bin agrv2k_erase.elf agrv2k_erase.bin

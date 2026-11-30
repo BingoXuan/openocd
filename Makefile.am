@@ -74,6 +74,8 @@ EXTRA_DIST += \
 	testing/agm/test-flash-loader.py \
 	contrib/loaders/flash/agrv2k/agrv2k.S \
 	contrib/loaders/flash/agrv2k/agrv2k.inc \
+	contrib/loaders/flash/agrv2k/agrv2k_erase.S \
+	contrib/loaders/flash/agrv2k/agrv2k_erase.inc \
 	contrib/loaders/flash/agrv2k/loader.ld \
 	contrib/loaders/flash/agrv2k/Makefile \
 	$(EXTRA_DIST_NEWS) \

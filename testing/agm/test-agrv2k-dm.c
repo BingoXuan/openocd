@@ -7,7 +7,7 @@
 #include <string.h>
 
 #define SRAM_BASE UINT32_C(0x20000000)
-#define SRAM_SIZE 1024
+#define SRAM_SIZE 8192
 
 struct model {
 	uint32_t dmi[128];
@@ -15,11 +15,12 @@ struct model {
 	uint32_t csr[4096];
 	uint8_t memory[SRAM_SIZE];
 	int64_t time;
-	unsigned int reads, writes, memory_reads, memory_writes, commands, fences, batches, write_batches;
+	unsigned int reads, writes, memory_reads, memory_writes, commands, fences, batches, write_batches, exchanges;
 	bool running, reset, resume_ack, have_reset;
 	bool busy_abstract, busy_sba, stall_halt, reject_csr, progbuf_exception;
 	bool error_after_store;
 	bool batch_busy_once;
+	bool batch_abstract_busy_once;
 	int fail_read, fail_write;
 };
 
@@ -208,10 +209,27 @@ static int model_write_many(void *ctx, uint32_t reg, const uint32_t *values, uns
 {
 	struct model *m = ctx;
 	m->write_batches++;
-	assert(reg == AGRV2K_SBDATA0 && count <= 128);
+	assert(reg == AGRV2K_SBDATA0 && count <= 1024);
 	for (unsigned int i = 0; i < count; ++i) {
 		if (model_write(ctx, reg, values[i]) != 0)
 			return -1;
+	}
+	return 0;
+}
+
+static int model_transfer_many(void *ctx, struct agrv2k_dm_transfer *transfers, unsigned int count)
+{
+	struct model *m = ctx;
+	m->exchanges++;
+	for (unsigned int i = 0; i < count; ++i) {
+		struct agrv2k_dm_transfer *t = &transfers[i];
+		int ret = t->write ? model_write(ctx, t->reg, t->value) : model_read(ctx, t->reg, &t->value);
+		if (ret)
+			return ret;
+		if (!t->write && t->reg == AGRV2K_ABSTRACTCS && m->batch_abstract_busy_once) {
+			t->value |= AGRV2K_ABSTRACT_BUSY;
+			m->batch_abstract_busy_once = false;
+		}
 	}
 	return 0;
 }
@@ -240,7 +258,7 @@ static struct agrv2k_dm make_dm(struct model *m)
 	return (struct agrv2k_dm) {
 		.io = {.read = model_read, .write = model_write, .now_ms = model_now,
 			.sleep_ms = model_sleep, .ctx = m, .read_many = model_read_many,
-			.write_many = model_write_many},
+			.write_many = model_write_many, .transfer_many = model_transfer_many},
 		.timeout_ms = 10,
 	};
 }
@@ -398,7 +416,7 @@ static void check_burst(void)
 	uint8_t output[SRAM_SIZE];
 	assert(agrv2k_dm_read_memory(&dm, SRAM_BASE, 4, SRAM_SIZE / 4, output) == 0);
 	assert(!memcmp(output, m.memory, sizeof(output)));
-	assert(m.memory_reads == SRAM_SIZE / 4 && m.batches == (SRAM_SIZE / 4 + 30) / 32);
+	assert(m.memory_reads == SRAM_SIZE / 4 && m.batches == (SRAM_SIZE / 4 + 254) / 256);
 	assert(!(m.dmi[AGRV2K_SBCS] & AGRV2K_SBREADONDATA));
 	/* A read at the last two words must not prefetch outside bounded SRAM. */
 	assert(agrv2k_dm_read_memory(&dm, SRAM_BASE + SRAM_SIZE - 8, 4, 2, output) == 0);
@@ -443,6 +461,58 @@ static void check_write_burst(void)
 	assert(m.write_batches == before);
 }
 
+static void check_gpr_context(void)
+{
+	struct model m;
+	struct agrv2k_dm dm = make_dm(&m);
+	assert(agrv2k_dm_examine(&dm) == 0);
+	uint32_t values[32], unchanged[32];
+	for (unsigned int i = 1; i < 32; ++i)
+		m.gpr[i] = UINT32_C(0xa5010000) + i;
+	assert(agrv2k_dm_gpr_read(&dm, UINT32_MAX, values) == 0);
+	assert(!memcmp(values, m.gpr, sizeof(values)) && m.exchanges == 1 && m.commands == 31);
+	for (unsigned int i = 1; i < 32; ++i)
+		values[i] ^= UINT32_C(0xfedcba98);
+	assert(agrv2k_dm_gpr_write(&dm, UINT32_MAX, values) == 0);
+	assert(!memcmp(values, m.gpr, sizeof(values)) && m.exchanges == 2 && m.commands == 62);
+	uint32_t mask = (UINT32_C(1) << 10) | (UINT32_C(1) << 31);
+	memcpy(unchanged, m.gpr, sizeof(unchanged));
+	values[10] ^= 0xa5a5;
+	values[31] ^= 0x5a5a;
+	assert(agrv2k_dm_gpr_write(&dm, mask, values) == 0);
+	for (unsigned int i = 0; i < 32; ++i)
+		assert(m.gpr[i] == (mask & (UINT32_C(1) << i) ? values[i] : unchanged[i]));
+	memset(values, 0x63, sizeof(values));
+	assert(agrv2k_dm_gpr_read(&dm, mask, values) == 0);
+	for (unsigned int i = 0; i < 32; ++i)
+		assert(values[i] == (mask & (UINT32_C(1) << i) ? m.gpr[i] : UINT32_C(0x63636363)));
+	memset(values, 0x63, sizeof(values));
+	memcpy(unchanged, values, sizeof(values));
+	m.batch_abstract_busy_once = true;
+	assert(agrv2k_dm_gpr_read(&dm, UINT32_MAX, values) == AGRV2K_DM_COMMAND_ERROR);
+	assert(!memcmp(values, unchanged, sizeof(values)));
+	m.fail_write = AGRV2K_COMMAND;
+	unsigned int before = m.commands;
+	assert(agrv2k_dm_gpr_read(&dm, UINT32_MAX, values) == AGRV2K_DM_IO);
+	assert(m.commands == before && !memcmp(values, unchanged, sizeof(values)));
+	assert(agrv2k_dm_gpr_write(&dm, UINT32_MAX, values) == AGRV2K_DM_IO);
+	assert(m.commands == before);
+	m.fail_write = -1;
+	dm.io.transfer_many = NULL;
+	assert(agrv2k_dm_gpr_read(&dm, UINT32_MAX, values) == 0);
+	assert(!memcmp(values, m.gpr, sizeof(values)));
+	assert(agrv2k_dm_gpr_write(&dm, UINT32_MAX, values) == 0);
+	m.running = true;
+	assert(agrv2k_dm_gpr_read(&dm, UINT32_MAX, values) == AGRV2K_DM_NOT_HALTED);
+	assert(agrv2k_dm_gpr_write(&dm, UINT32_MAX, values) == AGRV2K_DM_NOT_HALTED);
+	m.running = false;
+	dm.io.transfer_many = model_transfer_many;
+	m.busy_abstract = true;
+	before = m.commands;
+	assert(agrv2k_dm_gpr_read(&dm, UINT32_MAX, values) == AGRV2K_DM_TIMEOUT);
+	assert(m.commands == before);
+}
+
 int main(void)
 {
 	check_probe();
@@ -454,6 +524,7 @@ int main(void)
 	check_reset_and_contexts();
 	check_burst();
 	check_write_burst();
-	puts("AGRV2K_DM_CONTRACTS_PASS groups=9");
+	check_gpr_context();
+	puts("AGRV2K_DM_CONTRACTS_PASS groups=10");
 	return 0;
 }

@@ -15,9 +15,10 @@
 #define AGRV2K_FMC UINT32_C(0x40001000)
 #define AGRV2K_SR (AGRV2K_FMC + 0x0c)
 #define AGRV2K_CR (AGRV2K_FMC + 0x10)
-/* Continuous memory writer used by the AGM FLASH_EnableFastProgram API. */
 #define AGRV2K_FAST_PROGRAM UINT32_C(0x8211)
 #define AGRV2K_FAST_STOP UINT32_C(0x200)
+/* Beyond 8 KiB, backing up and restoring the FIFO costs more than it saves. */
+#define AGRV2K_WRITE_WORK_AREA 8192U
 
 struct agrv2k_flash_bank {
 	bool probed;
@@ -129,6 +130,9 @@ static int agrv2k_probe(struct flash_bank *bank)
 
 static int agrv2k_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
 {
+	static const uint8_t loader[] = {
+#include "../../../contrib/loaders/flash/agrv2k/agrv2k_erase.inc"
+	};
 	if (first > last || last >= bank->num_sectors)
 		return ERROR_FLASH_SECTOR_INVALID;
 	struct target *target = bank->target;
@@ -136,76 +140,83 @@ static int agrv2k_erase(struct flash_bank *bank, unsigned int first, unsigned in
 	int ret = agrv2k_prepare(target, &idle);
 	if (ret != ERROR_OK)
 		return ret;
-	for (unsigned int sector = first; ret == ERROR_OK && sector <= last; ++sector) {
-		ret = target_write_u32(target, AGRV2K_SR, 0x34);
-		if (ret == ERROR_OK)
-			ret = target_write_u32(target, AGRV2K_FMC + 0x14, bank->base + sector * AGRV2K_SECTOR_SIZE);
-		if (ret == ERROR_OK)
-			ret = target_write_u32(target, AGRV2K_CR, idle | 2);
-		if (ret == ERROR_OK) {
-			alive_sleep(1);
-			ret = target_write_u32(target, AGRV2K_CR, idle | 0x42);
+	struct working_area *code = NULL;
+	ret = target_alloc_working_area(target, sizeof(loader), &code);
+	if (ret == ERROR_OK)
+		ret = target_write_buffer(target, code->address, sizeof(loader), loader);
+	if (ret == ERROR_OK) {
+		struct reg_param params[5];
+		const char * const names[] = {"a0", "a1", "a2", "a3", "a4"};
+		const uint32_t values[] = {AGRV2K_FMC, last - first + 1,
+			bank->base + first * AGRV2K_SECTOR_SIZE, idle, 50000000};
+		for (unsigned int i = 0; i < ARRAY_SIZE(params); ++i) {
+			init_reg_param(&params[i], names[i], 32, i <= 2 ? PARAM_IN_OUT : PARAM_OUT);
+			buf_set_u32(params[i].value, 0, 32, values[i]);
 		}
-		if (ret == ERROR_OK)
-			ret = agrv2k_wait(target, 1000, true);
+		ret = target_run_algorithm(target, 0, NULL, ARRAY_SIZE(params), params,
+			code->address, code->address + sizeof(loader) - 4, (last - first + 2) * 1000, NULL);
+		if (ret == ERROR_OK && (buf_get_u32(params[0].value, 0, 32) ||
+			buf_get_u32(params[1].value, 0, 32) || buf_get_u32(params[2].value, 0, 32) !=
+			bank->base + (last + 1) * AGRV2K_SECTOR_SIZE)) {
+			LOG_TARGET_ERROR(target, "AGRV2K erase loader failed at 0x%08" PRIx32
+				", status=0x%08" PRIx32, buf_get_u32(params[2].value, 0, 32),
+				buf_get_u32(params[0].value, 0, 32));
+			ret = ERROR_FLASH_OPERATION_FAILED;
+		}
+		for (unsigned int i = 0; i < ARRAY_SIZE(params); ++i)
+			destroy_reg_param(&params[i]);
+	}
+	for (unsigned int sector = first; sector <= last; ++sector)
 		bank->sectors[sector].is_erased = ret == ERROR_OK ? 1 : -1;
+	if (target->state != TARGET_HALTED) {
+		LOG_TARGET_ERROR(target, "Erase loader not halted; SRAM left intact. Reset and reconnect required.");
+		if (code) {
+			free(code->backup);
+			code->backup = NULL;
+			target_free_working_area(target, code);
+		}
+		return ret == ERROR_OK ? ERROR_FAIL : ret;
 	}
 	int cleanup = agrv2k_lock(target, idle);
-	return ret != ERROR_OK ? ret : cleanup;
+	if (ret == ERROR_OK)
+		ret = cleanup;
+	if (code) {
+		cleanup = target_free_working_area(target, code);
+		if (ret == ERROR_OK)
+			ret = cleanup;
+	}
+	return ret;
 }
 
-static int agrv2k_write_blocks(struct target *target, const uint8_t *buffer, uint32_t bytes,
+static int agrv2k_write_fifo(struct target *target, const uint8_t *buffer, uint32_t bytes,
 		struct working_area *fifo, struct working_area *code, uint32_t code_size,
-		struct reg_param *params, unsigned int num_params)
+		struct reg_param *params, unsigned int num_params, uint32_t control)
 {
-	uint32_t begin = fifo->address + 8;
 	uint32_t address = buf_get_u32(params[4].value, 0, 32);
-	uint32_t capacity = fifo->size - 12;
-	unsigned int transfers = 0;
-	while (bytes) {
-		uint32_t chunk = MIN(bytes, capacity);
-		/* End intermediate transfers on a page boundary. Only the final
-		 * transfer needs the controller's partial-page commit. */
-		if (bytes > chunk && chunk >= 256)
-			chunk -= (address + chunk) & 255;
-		/* Stage while halted, then execute without SRAM accesses from the
-		 * debug master competing with the hart's Flash controller traffic. */
-		int ret = target_write_buffer(target, begin, chunk, buffer);
-		if (ret == ERROR_OK)
-			ret = target_write_u32(target, fifo->address, begin + chunk);
-		if (ret == ERROR_OK)
-			ret = target_write_u32(target, fifo->address + 4, begin);
-		uint32_t idle;
-		if (ret == ERROR_OK)
-			ret = agrv2k_prepare(target, &idle);
-		if (ret == ERROR_OK)
-			ret = target_write_u32(target, AGRV2K_SR, 0x34);
-		if (ret == ERROR_OK)
-			ret = target_write_u32(target, AGRV2K_CR, idle | AGRV2K_FAST_PROGRAM);
-		if (ret != ERROR_OK)
-			return ret;
-		buf_set_u32(params[0].value, 0, 32, AGRV2K_FMC);
-		buf_set_u32(params[1].value, 0, 32, chunk / 4);
-		buf_set_u32(params[4].value, 0, 32, address);
-		buf_set_u32(params[6].value, 0, 32, idle | AGRV2K_FAST_STOP);
-		ret = target_run_algorithm(target, 0, NULL, num_params, params,
-			code->address, code->address + code_size - 4, 10000, NULL);
-		if (ret != ERROR_OK)
-			return ret;
-		uint32_t status = buf_get_u32(params[0].value, 0, 32);
-		if (status || buf_get_u32(params[4].value, 0, 32) != address + chunk) {
-			LOG_ERROR("AGRV2K block loader failed at 0x%08" PRIx32 ", status=0x%08" PRIx32,
-				buf_get_u32(params[4].value, 0, 32), status);
-			return ERROR_FLASH_OPERATION_FAILED;
-		}
-		bytes -= chunk;
-		buffer += chunk;
-		address += chunk;
-		transfers++;
-		keep_alive();
+	int ret = target_write_u32(target, AGRV2K_SR, 0x34);
+	if (ret == ERROR_OK)
+		ret = target_write_u32(target, AGRV2K_CR, control);
+	if (ret == ERROR_OK)
+		ret = target_run_flash_async_algorithm(target, buffer, bytes / 4, 4,
+			0, NULL, num_params, params, fifo->address, fifo->size,
+			code->address, code->address + code_size - 4, NULL);
+	/* The common FIFO service can time out before joining the loader. */
+	if (target->running_alg) {
+		target_write_u32(target, fifo->address, 0);
+		int cleanup = target_wait_algorithm(target, 0, NULL, num_params, params,
+			code->address + code_size - 4, 1000, NULL);
+		if (cleanup != ERROR_OK)
+			ret = cleanup;
 	}
-	LOG_DEBUG("AGRV2K SRAM uploads: %u blocks", transfers);
-	return ERROR_OK;
+	uint32_t status = buf_get_u32(params[0].value, 0, 32);
+	uint32_t next = buf_get_u32(params[4].value, 0, 32);
+	if ((ret == ERROR_OK || status != AGRV2K_FMC) && (status || next != address + bytes)) {
+		LOG_ERROR("AGRV2K FIFO loader stopped at 0x%08" PRIx32 ", status=0x%08" PRIx32,
+			next, status);
+		if (ret == ERROR_OK)
+			ret = ERROR_FLASH_OPERATION_FAILED;
+	}
+	return ret;
 }
 
 static int agrv2k_write(struct flash_bank *bank, const uint8_t *buffer,
@@ -237,9 +248,9 @@ static int agrv2k_write(struct flash_bank *bank, const uint8_t *buffer,
 	if (ret == ERROR_OK)
 		ret = target_write_buffer(target, code->address, sizeof(loader), loader);
 	if (ret == ERROR_OK) {
-		uint32_t available = target_get_working_area_avail(target);
+		uint32_t available = MIN(target_get_working_area_avail(target), AGRV2K_WRITE_WORK_AREA - sizeof(loader));
 		ret = ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
-		for (unsigned int size = available > 8 ? MIN(MAX(256U, bytes + 4), MIN(65536U, available - 8)) & ~3U : 0;
+		for (unsigned int size = available > 8 ? MIN(MAX(256U, bytes + 4), available - 8) & ~3U : 0;
 			size >= 256; size = (size / 2) & ~3U) {
 			ret = target_alloc_working_area_try(target, size + 8, &fifo);
 			if (ret == ERROR_OK)
@@ -252,35 +263,36 @@ static int agrv2k_write(struct flash_bank *bank, const uint8_t *buffer,
 	ret = agrv2k_prepare(target, &idle);
 	if (ret != ERROR_OK)
 		goto release;
-	if (ret == ERROR_OK) {
-		struct reg_param params[7];
-		const char * const names[] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6"};
-		const uint32_t values[] = {AGRV2K_FMC, bytes / 4, fifo->address,
-			fifo->address + fifo->size, bank->base + offset, 1000000, idle | AGRV2K_FAST_STOP};
-		for (unsigned int i = 0; i < ARRAY_SIZE(params); ++i) {
-			init_reg_param(&params[i], names[i], 32, i == 0 || i == 4 ? PARAM_IN_OUT : PARAM_OUT);
-			buf_set_u32(params[i].value, 0, 32, values[i]);
-		}
-		LOG_INFO("AGRV2K SRAM block loader: %" PRIu32 " bytes, %" PRIu32
-			" byte buffer at 0x%08" PRIx32, count, fifo->size - 12, (uint32_t)fifo->address);
-		ret = agrv2k_write_blocks(target, buffer, bytes, fifo, code, sizeof(loader), params, ARRAY_SIZE(params));
-		for (unsigned int i = 0; i < ARRAY_SIZE(params); ++i)
-			destroy_reg_param(&params[i]);
+	struct reg_param params[7];
+	const char * const names[] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6"};
+	const uint32_t values[] = {AGRV2K_FMC, bytes / 4, fifo->address,
+		fifo->address + fifo->size, bank->base + offset, 1000000, idle | AGRV2K_FAST_STOP};
+	for (unsigned int i = 0; i < ARRAY_SIZE(params); ++i) {
+		init_reg_param(&params[i], names[i], 32, i == 0 || i == 4 ? PARAM_IN_OUT : PARAM_OUT);
+		buf_set_u32(params[i].value, 0, 32, values[i]);
 	}
+	LOG_INFO("AGRV2K SRAM FIFO loader: %" PRIu32 " bytes, %" PRIu32
+		" byte buffer at 0x%08" PRIx32, count, fifo->size - 12, (uint32_t)fifo->address);
+	ret = agrv2k_write_fifo(target, buffer, bytes, fifo, code, sizeof(loader), params,
+		ARRAY_SIZE(params), idle | AGRV2K_FAST_PROGRAM);
+	for (unsigned int i = 0; i < ARRAY_SIZE(params); ++i)
+		destroy_reg_param(&params[i]);
 	if (target->state != TARGET_HALTED) {
-		LOG_TARGET_ERROR(target, "Loader not halted; SRAM left intact. Reset and reconnect before retrying.");
-		/* Do not restore code beneath a running hart. Drop host backups and
-		 * allocator handles without writing SRAM; their user pointers refer
-		 * to this stack frame and must not escape on the failure path. */
+		LOG_TARGET_ERROR(target, "Loader not halted; SRAM left intact. Reset and reconnect required.");
+		/* Do not restore code beneath a running hart. Drop the host backups
+		 * without writing SRAM or keeping allocator pointers to this frame. */
 		free(fifo->backup);
 		fifo->backup = NULL;
-		target_free_working_area(target, fifo);
 		free(code->backup);
 		code->backup = NULL;
-		target_free_working_area(target, code);
-		free(padded);
-		return ret == ERROR_OK ? ERROR_FAIL : ret;
+		if (ret == ERROR_OK)
+			ret = ERROR_TARGET_NOT_HALTED;
+		goto release;
 	}
+	/* A transport failure may stop the hart before its closing instruction.
+	 * FastStop commits the partial page, then lock waits for the bus to idle. */
+	if (ret != ERROR_OK)
+		target_write_u32(target, AGRV2K_CR, idle | AGRV2K_FAST_STOP);
 	int cleanup = agrv2k_lock(target, idle);
 	if (ret == ERROR_OK)
 		ret = cleanup;

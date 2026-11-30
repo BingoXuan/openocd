@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "agrv2k_dm.h"
+#include <stddef.h>
 
 int agrv2k_dm_read(struct agrv2k_dm *dm, uint32_t reg, uint32_t *value)
 {
@@ -200,6 +201,87 @@ int agrv2k_dm_reg_write(struct agrv2k_dm *dm, uint32_t regno, uint32_t value)
 	return ret;
 }
 
+static int gpr_transfer(struct agrv2k_dm *dm, uint32_t mask, const uint32_t *input, uint32_t *output)
+{
+	bool write = input != NULL;
+	uint32_t values[32] = {0};
+	if (!(mask & ~UINT32_C(1)))
+		goto done;
+	if (!dm->io.transfer_many) {
+		for (unsigned int i = 1; i < 32; ++i) {
+			if (!(mask & (UINT32_C(1) << i)))
+				continue;
+			int ret = write ? agrv2k_dm_reg_write(dm, AGRV2K_GPR_BASE + i, input[i]) :
+				agrv2k_dm_reg_read(dm, AGRV2K_GPR_BASE + i, &values[i]);
+			if (ret != AGRV2K_DM_OK)
+				return ret;
+		}
+		goto done;
+	}
+	int ret = require_halted(dm);
+	uint32_t status;
+	if (ret == AGRV2K_DM_OK)
+		ret = abstract_ready(dm, &status);
+	if (ret == AGRV2K_DM_OK && (status & AGRV2K_CMDERR_MASK))
+		ret = agrv2k_dm_write(dm, AGRV2K_ABSTRACTCS, AGRV2K_CMDERR_MASK);
+	if (ret != AGRV2K_DM_OK)
+		return ret;
+	struct agrv2k_dm_transfer transfers[31 * 3];
+	unsigned int pos = 0;
+	for (unsigned int i = 1; i < 32; ++i) {
+		if (!(mask & (UINT32_C(1) << i)))
+			continue;
+		uint32_t command = (2U << 20) | (1U << 17) |
+			(write ? (1U << 16) : 0) | (AGRV2K_GPR_BASE + i);
+		if (write)
+			transfers[pos++] = (struct agrv2k_dm_transfer){AGRV2K_DATA0, input[i], true};
+		transfers[pos++] = (struct agrv2k_dm_transfer){AGRV2K_COMMAND, command, true};
+		transfers[pos++] = (struct agrv2k_dm_transfer){AGRV2K_ABSTRACTCS, 0, false};
+		if (!write)
+			transfers[pos++] = (struct agrv2k_dm_transfer){AGRV2K_DATA0, 0, false};
+	}
+	if (dm->io.transfer_many(dm->io.ctx, transfers, pos) != 0)
+		return AGRV2K_DM_IO;
+	/* Every command has its own checked completion. Never accept results
+	 * from a busy/failed batch, or replay a partially issued command batch. */
+	for (unsigned int i = write ? 2 : 1; i < pos; i += 3) {
+		status = transfers[i].value;
+		if (status & (AGRV2K_ABSTRACT_BUSY | AGRV2K_CMDERR_MASK)) {
+			dm->last_cmderr = (status >> 8) & 7;
+			if (abstract_ready(dm, &status) == AGRV2K_DM_OK)
+				agrv2k_dm_write(dm, AGRV2K_ABSTRACTCS, AGRV2K_CMDERR_MASK);
+			return AGRV2K_DM_COMMAND_ERROR;
+		}
+	}
+	if (!write) {
+		pos = 2;
+		for (unsigned int i = 1; i < 32; ++i) {
+			if (mask & (UINT32_C(1) << i)) {
+				values[i] = transfers[pos].value;
+				pos += 3;
+			}
+		}
+	}
+done:
+	if (output) {
+		for (unsigned int i = 0; i < 32; ++i) {
+			if (mask & (UINT32_C(1) << i))
+				output[i] = values[i];
+		}
+	}
+	return AGRV2K_DM_OK;
+}
+
+int agrv2k_dm_gpr_read(struct agrv2k_dm *dm, uint32_t mask, uint32_t values[32])
+{
+	return gpr_transfer(dm, mask, NULL, values);
+}
+
+int agrv2k_dm_gpr_write(struct agrv2k_dm *dm, uint32_t mask, const uint32_t values[32])
+{
+	return gpr_transfer(dm, mask, values, NULL);
+}
+
 int agrv2k_dm_resume(struct agrv2k_dm *dm, bool step)
 {
 	uint32_t dcsr;
@@ -365,8 +447,8 @@ static int write_memory_burst(struct agrv2k_dm *dm, uint32_t address,
 	if (ret == AGRV2K_DM_OK)
 		ret = agrv2k_dm_write(dm, AGRV2K_SBADDRESS0, address);
 	while (ret == AGRV2K_DM_OK && count) {
-		uint32_t values[128];
-		unsigned int words = count < 128 ? count : 128;
+		uint32_t values[1024];
+		unsigned int words = count < 1024 ? count : 1024;
 		for (unsigned int i = 0; i < words; ++i) {
 			values[i] = 0;
 			for (unsigned int j = 0; j < 4; ++j)
@@ -403,8 +485,8 @@ static int read_memory_burst(struct agrv2k_dm *dm, uint32_t address,
 	while (ret == AGRV2K_DM_OK && count > 1) {
 		/* Every data read starts the next access. Leave the final word for
 		 * a non-triggering read, so no access goes past the requested range. */
-		unsigned int words = count - 1 < 32 ? count - 1 : 32;
-		uint32_t regs[33], values[33];
+		unsigned int words = count - 1 < 256 ? count - 1 : 256;
+		uint32_t regs[257], values[257];
 		for (unsigned int i = 0; i < words; ++i) {
 			regs[i] = AGRV2K_SBDATA0;
 		}

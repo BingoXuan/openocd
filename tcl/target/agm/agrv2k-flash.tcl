@@ -71,25 +71,16 @@ proc agrv2k_flash_lock {idle} {
 }
 
 proc agrv2k_flash_erase {address length} {
-	global AGRV2K_FLASH_CONTROLLER AGRV2K_FLASH_SECTOR_SIZE
+	global AGRV2K_TARGET AGRV2K_FLASH_SECTOR_SIZE
 	set address [agrv2k_flash_bounds $address $length]
 	if {$address % $AGRV2K_FLASH_SECTOR_SIZE || $length % $AGRV2K_FLASH_SECTOR_SIZE} {
 		error "AGRV2K erase range must cover complete 4096-byte sectors"
 	}
-	set idle [agrv2k_flash_prepare]
-	set failed [catch {
-		for {set current $address} {$current < $address + $length} {incr current $AGRV2K_FLASH_SECTOR_SIZE} {
-			mww [expr {$AGRV2K_FLASH_CONTROLLER + 0x0c}] 0x34
-			mww [expr {$AGRV2K_FLASH_CONTROLLER + 0x14}] $current
-			mww [expr {$AGRV2K_FLASH_CONTROLLER + 0x10}] [expr {$idle | 2}]
-			sleep 1
-			mww [expr {$AGRV2K_FLASH_CONTROLLER + 0x10}] [expr {$idle | 0x42}]
-			agrv2k_flash_wait 1000 1
-		}
-	} failure]
-	set lock_failed [catch {agrv2k_flash_lock $idle} lock_failure]
-	if {$failed} { error $failure }
-	if {$lock_failed} { error $lock_failure }
+	targets $AGRV2K_TARGET
+	if {[$AGRV2K_TARGET curstate] ne "halted"} {
+		error "AGRV2K must already be halted before a flash operation"
+	}
+	flash erase_address $address $length
 }
 
 proc agrv2k_flash_program {filename address} {

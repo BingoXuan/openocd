@@ -54,6 +54,12 @@ enum agrv2k_dm_register {
 #define AGRV2K_CSR_DPC 0x7b1
 #define AGRV2K_GPR_BASE 0x1000
 
+struct agrv2k_dm_transfer {
+	uint32_t reg;
+	uint32_t value;
+	bool write;
+};
+
 struct agrv2k_dm_io {
 	/* DMI register indices, not CPU addresses or AP byte addresses. */
 	int (*read)(void *ctx, uint32_t reg, uint32_t *value);
@@ -65,6 +71,8 @@ struct agrv2k_dm_io {
 	int (*read_many)(void *ctx, const uint32_t *regs, uint32_t *values, unsigned int count);
 	/* Optional ordered writes, completed before returning; SRAM staging only. */
 	int (*write_many)(void *ctx, uint32_t reg, const uint32_t *values, unsigned int count);
+	/* Ordered mixed reads/writes; read values are valid only on success. */
+	int (*transfer_many)(void *ctx, struct agrv2k_dm_transfer *transfers, unsigned int count);
 };
 
 struct agrv2k_dm {
@@ -86,6 +94,8 @@ int agrv2k_dm_reset_assert(struct agrv2k_dm *dm, bool halt);
 int agrv2k_dm_reset_deassert(struct agrv2k_dm *dm, bool halt);
 int agrv2k_dm_reg_read(struct agrv2k_dm *dm, uint32_t regno, uint32_t *value);
 int agrv2k_dm_reg_write(struct agrv2k_dm *dm, uint32_t regno, uint32_t value);
+int agrv2k_dm_gpr_read(struct agrv2k_dm *dm, uint32_t mask, uint32_t values[32]);
+int agrv2k_dm_gpr_write(struct agrv2k_dm *dm, uint32_t mask, const uint32_t values[32]);
 int agrv2k_dm_read_memory(struct agrv2k_dm *dm, uint32_t address,
 		unsigned int size, uint32_t count, uint8_t *buffer);
 int agrv2k_dm_write_memory(struct agrv2k_dm *dm, uint32_t address,
