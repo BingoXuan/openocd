@@ -12,6 +12,7 @@
 #include "target/arm_adi_v5.h"
 #include "target/register.h"
 #include "target/algorithm.h"
+#include "target/breakpoints.h"
 #include <helper/binarybuffer.h>
 #include <helper/time_support.h>
 
@@ -35,6 +36,8 @@ struct agrv2k_common {
 	struct agrv2k_reg reg_info[AGRV2K_TOTAL_REGS];
 	uint8_t reg_values[AGRV2K_TOTAL_REGS][4];
 	bool algorithm_active;
+	bool triggers_need_sync;
+	struct agrv2k_trigger triggers[AGRV2K_MAX_TRIGGERS];
 	uint32_t saved_gpr[32];
 	uint32_t saved_pc, saved_dcsr, saved_mstatus;
 };
@@ -239,18 +242,78 @@ static int agrv2k_init(struct command_context *cmd_ctx, struct target *target)
 	return ERROR_OK;
 }
 
+static void agrv2k_release_triggers(struct agrv2k_common *common)
+{
+	bool claimed = false;
+	for (unsigned int i = 0; i < AGRV2K_MAX_TRIGGERS; ++i)
+		claimed |= common->triggers[i].control != 0;
+	if (!claimed)
+		return;
+	/* target_destroy() may be called while running. Restore our slots in
+	 * debug mode, then resume a previously running hart. */
+	uint32_t status;
+	int ret = agrv2k_dm_read(&common->dm, AGRV2K_DMSTATUS, &status);
+	if (ret != AGRV2K_DM_OK)
+		goto failed;
+	bool running = status & AGRV2K_ALLRUNNING;
+	if (running)
+		ret = agrv2k_dm_halt(&common->dm);
+	if (ret != AGRV2K_DM_OK)
+		goto failed;
+	for (unsigned int i = 0; i < AGRV2K_MAX_TRIGGERS; ++i) {
+		if (common->triggers[i].control) {
+			int cleanup = agrv2k_dm_trigger_remove(&common->dm, i, &common->triggers[i]);
+			if (ret == AGRV2K_DM_OK)
+				ret = cleanup;
+		}
+	}
+	if (ret == AGRV2K_DM_OK && running)
+		ret = agrv2k_dm_resume(&common->dm, false);
+	if (ret == AGRV2K_DM_OK)
+		return;
+failed:
+	LOG_TARGET_WARNING(common->target, "Could not restore AGRV2K trigger state on shutdown; reset the target");
+}
+
 static void agrv2k_deinit(struct target *target)
 {
 	struct agrv2k_common *common = target->arch_info;
 	if (common) {
-		if (common->ap)
+		if (common->ap) {
+			agrv2k_release_triggers(common);
 			dap_put_ap(common->ap);
+		}
 		register_unlink_cache(&target->reg_cache, &common->cache);
 		free(common);
 	}
 	free(target->private_config);
 	target->private_config = NULL;
 	target->arch_info = NULL;
+}
+
+static int agrv2k_sync_triggers(struct agrv2k_common *common)
+{
+	common->triggers_need_sync = false;
+	bool registered[AGRV2K_MAX_TRIGGERS] = {0};
+	for (const struct breakpoint *bp = common->target->breakpoints; bp; bp = bp->next) {
+		if (bp->is_set && bp->type == BKPT_HARD && bp->number < AGRV2K_MAX_TRIGGERS)
+			registered[bp->number] = true;
+	}
+	for (unsigned int i = 0; i < AGRV2K_MAX_TRIGGERS; ++i) {
+		if (!common->triggers[i].control)
+			continue;
+		/* A failed add can leave a slot reserved for cleanup without a
+		 * corresponding breakpoint in the OpenOCD list. */
+		int ret = registered[i] ? agrv2k_dm_trigger_enable(&common->dm, i, &common->triggers[i], true) :
+			agrv2k_dm_trigger_remove(&common->dm, i, &common->triggers[i]);
+		if (ret != AGRV2K_DM_OK) {
+			common->dm.trigger_state_unknown = true;
+			LOG_TARGET_ERROR(common->target, "Could not reconcile AGRV2K trigger %u after reset", i);
+			return agrv2k_result(common, ret);
+		}
+	}
+	common->dm.trigger_state_unknown = false;
+	return ERROR_OK;
 }
 
 static int agrv2k_poll(struct target *target)
@@ -270,6 +333,7 @@ static int agrv2k_poll(struct target *target)
 	}
 	if (status & AGRV2K_ANYHAVERESET) {
 		register_cache_invalidate(&common->cache);
+		common->triggers_need_sync = true;
 		ret = agrv2k_dm_write(&common->dm, AGRV2K_DMCONTROL,
 			AGRV2K_DMACTIVE | AGRV2K_ACKHAVERESET);
 		if (ret != AGRV2K_DM_OK)
@@ -277,6 +341,7 @@ static int agrv2k_poll(struct target *target)
 	}
 	if (status & AGRV2K_ALLHALTED) {
 		target->state = TARGET_HALTED;
+		int sync = common->triggers_need_sync ? agrv2k_sync_triggers(common) : ERROR_OK;
 		if (previous != TARGET_HALTED) {
 			register_cache_invalidate(&common->cache);
 			uint32_t dcsr;
@@ -287,6 +352,7 @@ static int agrv2k_poll(struct target *target)
 			target_call_event_callbacks(target, previous == TARGET_DEBUG_RUNNING ?
 				TARGET_EVENT_DEBUG_HALTED : TARGET_EVENT_HALTED);
 		}
+		return sync;
 	} else if (status & AGRV2K_ALLRUNNING) {
 		if (previous != TARGET_DEBUG_RUNNING)
 			target->state = TARGET_RUNNING;
@@ -321,22 +387,141 @@ static int agrv2k_halt(struct target *target)
 	return ret == ERROR_OK ? agrv2k_poll(target) : ret;
 }
 
+static int agrv2k_check_trigger_state(struct target *target)
+{
+	struct agrv2k_common *common = target->arch_info;
+	if (common->dm.trigger_state_unknown) {
+		LOG_TARGET_ERROR(target, "AGRV2K trigger state uncertain; reset and reconnect");
+		return ERROR_FAIL;
+	}
+	return ERROR_OK;
+}
+
+static int agrv2k_add_breakpoint(struct target *target, struct breakpoint *breakpoint)
+{
+	struct agrv2k_common *common = target->arch_info;
+	if (breakpoint->type != BKPT_HARD) {
+		LOG_TARGET_ERROR(target, "AGRV2K supports hardware breakpoints; use bp ... hw or GDB hbreak");
+		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+	}
+	if (!target_was_examined(target)) {
+		LOG_TARGET_ERROR(target, "Examine the AGRV2K target before setting a breakpoint");
+		return ERROR_TARGET_NOT_EXAMINED;
+	}
+	if (target->state != TARGET_HALTED) {
+		LOG_TARGET_ERROR(target, "Halt the AGRV2K hart before setting a breakpoint");
+		return ERROR_TARGET_NOT_HALTED;
+	}
+	if (breakpoint->address > UINT32_MAX || (breakpoint->address & 1))
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	int ret = agrv2k_check_trigger_state(target);
+	if (ret != ERROR_OK)
+		return ret;
+	unsigned int index;
+	ret = agrv2k_dm_trigger_add(&common->dm, common->triggers, breakpoint->address, &index);
+	if (ret == AGRV2K_DM_UNSUPPORTED) {
+		LOG_TARGET_ERROR(target, "No supported free AGRV2K execution trigger");
+		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+	}
+	if (ret != AGRV2K_DM_OK)
+		return agrv2k_result(common, ret);
+	breakpoint_hw_set(breakpoint, index);
+	return ERROR_OK;
+}
+
+static int agrv2k_remove_breakpoint(struct target *target, struct breakpoint *breakpoint)
+{
+	struct agrv2k_common *common = target->arch_info;
+	if (!breakpoint->is_set)
+		return ERROR_OK;
+	if (target->state != TARGET_HALTED)
+		return ERROR_TARGET_NOT_HALTED;
+	if (breakpoint->type != BKPT_HARD || breakpoint->number >= AGRV2K_MAX_TRIGGERS)
+		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+	int ret = agrv2k_dm_trigger_remove(&common->dm, breakpoint->number,
+		&common->triggers[breakpoint->number]);
+	if (ret == AGRV2K_DM_OK)
+		breakpoint->is_set = false;
+	return agrv2k_result(common, ret);
+}
+
+static int agrv2k_watchpoint_unsupported(struct target *target, struct watchpoint *watchpoint)
+{
+	LOG_TARGET_ERROR(target, "AGRV2K data watchpoints are not implemented");
+	return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+}
+
+static int agrv2k_breakpoint_at_pc(struct target *target, struct breakpoint **breakpoint)
+{
+	struct agrv2k_common *common = target->arch_info;
+	*breakpoint = NULL;
+	if (!target->breakpoints)
+		return ERROR_OK;
+	uint32_t pc;
+	int ret = agrv2k_dm_reg_read(&common->dm, AGRV2K_CSR_DPC, &pc);
+	if (ret != AGRV2K_DM_OK)
+		return agrv2k_result(common, ret);
+	struct breakpoint *match = breakpoint_find(target, pc);
+	if (match && match->type == BKPT_HARD && match->is_set && match->number < AGRV2K_MAX_TRIGGERS)
+		*breakpoint = match;
+	return ERROR_OK;
+}
+
+static int agrv2k_step_past_breakpoint(struct target *target, const struct breakpoint *breakpoint)
+{
+	struct agrv2k_common *common = target->arch_info;
+	unsigned int index = breakpoint->number;
+	int ret = agrv2k_dm_trigger_step(&common->dm, index, &common->triggers[index]);
+	register_cache_invalidate(&common->cache);
+	if (common->dm.trigger_state_unknown) {
+		uint32_t status;
+		if (agrv2k_dm_read(&common->dm, AGRV2K_DMSTATUS, &status) != AGRV2K_DM_OK ||
+			!(status & AGRV2K_ALLHALTED))
+			target->state = TARGET_UNKNOWN;
+		LOG_TARGET_ERROR(target, "Could not verify AGRV2K trigger %u after single-step", index);
+	}
+	return agrv2k_result(common, ret);
+}
+
 static int agrv2k_resume(struct target *target, bool current, target_addr_t address,
 		bool handle_breakpoints, bool debug_execution)
 {
 	struct agrv2k_common *common = target->arch_info;
 	if (target->state != TARGET_HALTED)
 		return ERROR_TARGET_NOT_HALTED;
+	int ret = agrv2k_check_trigger_state(target);
+	if (ret != ERROR_OK)
+		return ret;
 	if (!current) {
 		if (address > UINT32_MAX || (address & 1))
 			return ERROR_COMMAND_ARGUMENT_INVALID;
-		int ret = agrv2k_result(common, agrv2k_dm_reg_write(&common->dm, AGRV2K_CSR_DPC, address));
+		ret = agrv2k_result(common, agrv2k_dm_reg_write(&common->dm, AGRV2K_CSR_DPC, address));
 		if (ret != ERROR_OK)
 			return ret;
 	}
-	int ret = agrv2k_result(common, agrv2k_dm_resume(&common->dm, false));
-	if (ret != ERROR_OK)
-		return ret;
+	bool continue_run = true;
+	if (handle_breakpoints && current && !debug_execution && target->debug_reason == DBG_REASON_BREAKPOINT) {
+		struct breakpoint *breakpoint;
+		ret = agrv2k_breakpoint_at_pc(target, &breakpoint);
+		if (ret != ERROR_OK)
+			return ret;
+		if (breakpoint) {
+			ret = agrv2k_step_past_breakpoint(target, breakpoint);
+			if (ret != ERROR_OK)
+				return ret;
+			uint32_t dcsr;
+			ret = agrv2k_result(common, agrv2k_dm_reg_read(&common->dm, AGRV2K_CSR_DCSR, &dcsr));
+			if (ret != ERROR_OK)
+				return ret;
+			/* Report a different halt cause instead of continuing past it. */
+			continue_run = ((dcsr >> 6) & 7) == 4;
+		}
+	}
+	if (continue_run) {
+		ret = agrv2k_result(common, agrv2k_dm_resume(&common->dm, false));
+		if (ret != ERROR_OK)
+			return ret;
+	}
 	register_cache_invalidate(&common->cache);
 	target->state = debug_execution ? TARGET_DEBUG_RUNNING : TARGET_RUNNING;
 	target->debug_reason = DBG_REASON_NOTHALTED;
@@ -349,14 +534,24 @@ static int agrv2k_step(struct target *target, bool current, target_addr_t addres
 	struct agrv2k_common *common = target->arch_info;
 	if (target->state != TARGET_HALTED)
 		return ERROR_TARGET_NOT_HALTED;
+	int ret = agrv2k_check_trigger_state(target);
+	if (ret != ERROR_OK)
+		return ret;
 	if (!current) {
 		if (address > UINT32_MAX || (address & 1))
 			return ERROR_COMMAND_ARGUMENT_INVALID;
-		int ret = agrv2k_result(common, agrv2k_dm_reg_write(&common->dm, AGRV2K_CSR_DPC, address));
+		ret = agrv2k_result(common, agrv2k_dm_reg_write(&common->dm, AGRV2K_CSR_DPC, address));
 		if (ret != ERROR_OK)
 			return ret;
 	}
-	int ret = agrv2k_result(common, agrv2k_dm_resume(&common->dm, true));
+	struct breakpoint *breakpoint = NULL;
+	if (handle_breakpoints) {
+		ret = agrv2k_breakpoint_at_pc(target, &breakpoint);
+		if (ret != ERROR_OK)
+			return ret;
+	}
+	ret = breakpoint ? agrv2k_step_past_breakpoint(target, breakpoint) :
+		agrv2k_result(common, agrv2k_dm_resume(&common->dm, true));
 	if (ret != ERROR_OK)
 		return ret;
 	register_cache_invalidate(&common->cache);
@@ -372,6 +567,7 @@ static int agrv2k_reset_assert(struct target *target)
 	if (ret == ERROR_OK) {
 		register_cache_invalidate(&common->cache);
 		common->algorithm_active = false;
+		common->triggers_need_sync = true;
 		target->running_alg = false;
 		target->state = TARGET_RESET;
 	}
@@ -656,6 +852,10 @@ struct target_type agrv2k_target = {
 	.halt = agrv2k_halt,
 	.resume = agrv2k_resume,
 	.step = agrv2k_step,
+	.add_breakpoint = agrv2k_add_breakpoint,
+	.remove_breakpoint = agrv2k_remove_breakpoint,
+	.add_watchpoint = agrv2k_watchpoint_unsupported,
+	.remove_watchpoint = agrv2k_watchpoint_unsupported,
 	.assert_reset = agrv2k_reset_assert,
 	.deassert_reset = agrv2k_reset_deassert,
 	.read_memory = agrv2k_read_memory,

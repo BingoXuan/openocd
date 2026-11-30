@@ -77,6 +77,9 @@ jobs:
           openocd="$(cygpath -u "$RUNNER_TEMP")/openocd-windows-x64/bin/openocd.exe"
           python testing/agm/check-configs.py --openocd "$openocd" > ci-results/configs.json
           python testing/agm/check-isolation.py --openocd "$openocd" > ci-results/isolation.json
+          "$openocd" -f testing/agm/breakpoint-dispatch.tcl 2>&1 | tee ci-results/breakpoint-dispatch.txt
+          grep -F 'Examine the AGRV2K target before setting a breakpoint' ci-results/breakpoint-dispatch.txt
+          grep -F 'AGRV2K_BREAKPOINT_DISPATCH_PASS' ci-results/breakpoint-dispatch.txt
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -O2 -Isrc \
             testing/agm/test-agrv2k-dm.c src/target/agm/agrv2k_dm.c \
             -o ci-results/test-agrv2k-dm.exe

@@ -171,8 +171,12 @@ static int csr_via_progbuf(struct agrv2k_dm *dm, uint32_t csr,
 		if (ret == AGRV2K_DM_OK)
 			ret = access_register(dm, AGRV2K_GPR_BASE + 8, false, value);
 	}
+	unsigned int cmderr = dm->last_cmderr;
 	int cleanup = access_register(dm, AGRV2K_GPR_BASE + 8, true, &saved);
-	return ret != AGRV2K_DM_OK ? ret : cleanup;
+	if (cleanup != AGRV2K_DM_OK)
+		return cleanup;
+	dm->last_cmderr = cmderr;
+	return ret;
 }
 
 int agrv2k_dm_reg_read(struct agrv2k_dm *dm, uint32_t regno, uint32_t *value)
@@ -280,6 +284,228 @@ int agrv2k_dm_gpr_read(struct agrv2k_dm *dm, uint32_t mask, uint32_t values[32])
 int agrv2k_dm_gpr_write(struct agrv2k_dm *dm, uint32_t mask, const uint32_t values[32])
 {
 	return gpr_transfer(dm, mask, values, NULL);
+}
+
+#define AGRV2K_CSR_MISA 0x301
+#define AGRV2K_CSR_TSELECT 0x7a0
+#define AGRV2K_CSR_TDATA1 0x7a1
+#define AGRV2K_CSR_TDATA2 0x7a2
+#define AGRV2K_CSR_TDATA3 0x7a3
+#define AGRV2K_CSR_TINFO 0x7a4
+#define AGRV2K_TRIGGER_MCONTROL 2U
+#define AGRV2K_TRIGGER_MCONTROL6 6U
+#define AGRV2K_TRIGGER_DISABLED 15U
+#define AGRV2K_TRIGGER_DMODE (UINT32_C(1) << 27)
+#define AGRV2K_TRIGGER_CHAIN (UINT32_C(1) << 11)
+#define AGRV2K_TRIGGER_ACTION_DEBUG (UINT32_C(1) << 12)
+#define AGRV2K_TRIGGER_ACCESS UINT32_C(7)
+#define AGRV2K_TRIGGER_EXECUTE UINT32_C(4)
+
+static bool trigger_control_matches(uint32_t actual, uint32_t expected)
+{
+	/* Ignore maskmax/hit for mcontrol and uncertain/hit1/hit0 for mcontrol6. */
+	uint32_t ignored = (expected >> 28) == AGRV2K_TRIGGER_MCONTROL ? UINT32_C(0x07f00000) :
+		(expected >> 28) == AGRV2K_TRIGGER_MCONTROL6 ? UINT32_C(0x06400000) : 0;
+	return ((actual ^ expected) & ~ignored) == 0;
+}
+
+static int trigger_select(struct agrv2k_dm *dm, unsigned int index)
+{
+	int ret = agrv2k_dm_reg_write(dm, AGRV2K_CSR_TSELECT, index);
+	uint32_t selected;
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TSELECT, &selected);
+	if (ret == AGRV2K_DM_OK && selected != index)
+		return AGRV2K_DM_UNSUPPORTED;
+	return ret;
+}
+
+static int trigger_restore_select(struct agrv2k_dm *dm, uint32_t select, int result)
+{
+	int cleanup = trigger_select(dm, select);
+	if (cleanup != AGRV2K_DM_OK) {
+		dm->trigger_state_unknown = true;
+		return cleanup;
+	}
+	return result;
+}
+
+static int trigger_read(struct agrv2k_dm *dm, uint32_t *control, uint32_t *address)
+{
+	int ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TDATA1, control);
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TDATA2, address);
+	return ret;
+}
+
+static int trigger_write(struct agrv2k_dm *dm, uint32_t control, uint32_t address)
+{
+	/* Disable all matches before changing the address. Check WARL readback
+	 * so an unwanted action or match mode can never reach a running hart. */
+	uint32_t actual;
+	int ret = agrv2k_dm_reg_write(dm, AGRV2K_CSR_TDATA1, control & ~AGRV2K_TRIGGER_ACCESS);
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TDATA1, &actual);
+	if (ret == AGRV2K_DM_OK && (actual & AGRV2K_TRIGGER_ACCESS))
+		return AGRV2K_DM_UNSUPPORTED;
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_write(dm, AGRV2K_CSR_TDATA2, address);
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TDATA2, &actual);
+	if (ret == AGRV2K_DM_OK && actual != address)
+		return AGRV2K_DM_UNSUPPORTED;
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_write(dm, AGRV2K_CSR_TDATA1, control);
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TDATA1, &actual);
+	if (ret == AGRV2K_DM_OK && !trigger_control_matches(actual, control))
+		return AGRV2K_DM_UNSUPPORTED;
+	return ret;
+}
+
+static bool optional_csr_absent(const struct agrv2k_dm *dm, int result)
+{
+	/* The program-buffer fallback reports an illegal CSR as an exception. */
+	return result == AGRV2K_DM_UNSUPPORTED ||
+		(result == AGRV2K_DM_COMMAND_ERROR && dm->last_cmderr == 3);
+}
+
+int agrv2k_dm_trigger_add(struct agrv2k_dm *dm, struct agrv2k_trigger slots[AGRV2K_MAX_TRIGGERS],
+		uint32_t address, unsigned int *index)
+{
+	uint32_t misa, select;
+	int ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_MISA, &misa);
+	if (ret == AGRV2K_DM_OK)
+		ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TSELECT, &select);
+	if (ret != AGRV2K_DM_OK)
+		return optional_csr_absent(dm, ret) ? AGRV2K_DM_UNSUPPORTED : ret;
+	uint32_t modes = (1U << 6) | ((misa & (1U << 18)) ? 1U << 4 : 0) |
+		((misa & (1U << 20)) ? 1U << 3 : 0);
+	bool previous_chain = false;
+	ret = AGRV2K_DM_UNSUPPORTED;
+	for (unsigned int i = 0; i < AGRV2K_MAX_TRIGGERS; ++i) {
+		ret = trigger_select(dm, i);
+		if (ret != AGRV2K_DM_OK)
+			break;
+		uint32_t old_control, old_address;
+		ret = trigger_read(dm, &old_control, &old_address);
+		if (ret != AGRV2K_DM_OK)
+			break;
+		unsigned int type = old_control >> 28;
+		bool chained = previous_chain || (old_control & AGRV2K_TRIGGER_CHAIN);
+		previous_chain = old_control & AGRV2K_TRIGGER_CHAIN;
+		ret = AGRV2K_DM_UNSUPPORTED;
+		if (!type)
+			break;
+		if (chained || slots[i].control || (old_control & (AGRV2K_TRIGGER_ACCESS | AGRV2K_TRIGGER_DMODE)))
+			continue;
+		if (type == AGRV2K_TRIGGER_DISABLED) {
+			uint32_t info;
+			ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TINFO, &info);
+			if (optional_csr_absent(dm, ret)) {
+				ret = AGRV2K_DM_UNSUPPORTED;
+				continue;
+			}
+			if (ret != AGRV2K_DM_OK)
+				break;
+			type = (info & (1U << AGRV2K_TRIGGER_MCONTROL)) ? AGRV2K_TRIGGER_MCONTROL :
+				(info & (1U << AGRV2K_TRIGGER_MCONTROL6)) ? AGRV2K_TRIGGER_MCONTROL6 : 0;
+		}
+		ret = AGRV2K_DM_UNSUPPORTED;
+		if (type != AGRV2K_TRIGGER_MCONTROL && type != AGRV2K_TRIGGER_MCONTROL6)
+			continue;
+		/* Respect context filters that another debugger or firmware configured. */
+		uint32_t filter;
+		ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TDATA3, &filter);
+		if (ret == AGRV2K_DM_OK && filter) {
+			ret = AGRV2K_DM_UNSUPPORTED;
+			continue;
+		}
+		if (ret != AGRV2K_DM_OK && !optional_csr_absent(dm, ret))
+			break;
+		uint32_t control = ((uint32_t)type << 28) | AGRV2K_TRIGGER_DMODE | modes |
+			AGRV2K_TRIGGER_ACTION_DEBUG | AGRV2K_TRIGGER_EXECUTE;
+		struct agrv2k_trigger *trigger = &slots[i];
+		*trigger = (struct agrv2k_trigger){control, address, old_control, old_address};
+		*index = i;
+		ret = trigger_write(dm, control, address);
+		if (ret != AGRV2K_DM_OK) {
+			if (trigger_write(dm, old_control, old_address) == AGRV2K_DM_OK) {
+				trigger->control = 0;
+				/* WARL rejection can be specific to this slot. */
+				if (ret == AGRV2K_DM_UNSUPPORTED)
+					continue;
+			} else {
+				dm->trigger_state_unknown = true;
+			}
+		}
+		break;
+	}
+	return trigger_restore_select(dm, select, ret);
+}
+
+static int trigger_update(struct agrv2k_dm *dm, unsigned int index, const struct agrv2k_trigger *trigger,
+		uint32_t control, uint32_t address)
+{
+	if (index >= AGRV2K_MAX_TRIGGERS || !trigger->control)
+		return AGRV2K_DM_UNSUPPORTED;
+	uint32_t select, actual, actual_address;
+	int ret = agrv2k_dm_reg_read(dm, AGRV2K_CSR_TSELECT, &select);
+	if (ret != AGRV2K_DM_OK)
+		return ret;
+	ret = trigger_select(dm, index);
+	if (ret == AGRV2K_DM_OK)
+		ret = trigger_read(dm, &actual, &actual_address);
+	if (ret == AGRV2K_DM_OK && (actual_address != address || !trigger_control_matches(actual, control))) {
+		bool ours = actual_address == trigger->address &&
+			(trigger_control_matches(actual, trigger->control) ||
+			trigger_control_matches(actual, trigger->control & ~AGRV2K_TRIGGER_EXECUTE));
+		bool original = actual_address == trigger->saved_address &&
+			trigger_control_matches(actual, trigger->saved_control);
+		if (!ours && !original)
+			ret = AGRV2K_DM_COMMAND_ERROR;
+		else {
+			ret = trigger_write(dm, control, address);
+			if (ret != AGRV2K_DM_OK && trigger_write(dm, actual, actual_address) != AGRV2K_DM_OK)
+				dm->trigger_state_unknown = true;
+		}
+	}
+	return trigger_restore_select(dm, select, ret);
+}
+
+int agrv2k_dm_trigger_enable(struct agrv2k_dm *dm, unsigned int index,
+		const struct agrv2k_trigger *trigger, bool enable)
+{
+	uint32_t control = enable ? trigger->control : trigger->control & ~AGRV2K_TRIGGER_EXECUTE;
+	return trigger_update(dm, index, trigger, control, trigger->address);
+}
+
+int agrv2k_dm_trigger_remove(struct agrv2k_dm *dm, unsigned int index, struct agrv2k_trigger *trigger)
+{
+	int ret = trigger_update(dm, index, trigger, trigger->saved_control, trigger->saved_address);
+	if (ret == AGRV2K_DM_OK)
+		trigger->control = 0;
+	return ret;
+}
+
+int agrv2k_dm_trigger_step(struct agrv2k_dm *dm, unsigned int index, const struct agrv2k_trigger *trigger)
+{
+	int ret = agrv2k_dm_trigger_enable(dm, index, trigger, false);
+	if (ret != AGRV2K_DM_OK)
+		return ret;
+	ret = agrv2k_dm_resume(dm, true);
+	/* An error after RESUMEREQ may leave the hart running. Confirm it is
+	 * halted before attempting to restore the breakpoint. */
+	if (ret != AGRV2K_DM_OK && agrv2k_dm_halt(dm) != AGRV2K_DM_OK) {
+		dm->trigger_state_unknown = true;
+		return ret;
+	}
+	int cleanup = agrv2k_dm_trigger_enable(dm, index, trigger, true);
+	if (cleanup != AGRV2K_DM_OK) {
+		dm->trigger_state_unknown = true;
+		return cleanup;
+	}
+	return ret;
 }
 
 int agrv2k_dm_resume(struct agrv2k_dm *dm, bool step)

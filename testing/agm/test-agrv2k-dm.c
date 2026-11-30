@@ -8,6 +8,21 @@
 
 #define SRAM_BASE UINT32_C(0x20000000)
 #define SRAM_SIZE 8192
+#define TSELECT 0x7a0
+#define TDATA1 0x7a1
+#define TDATA2 0x7a2
+#define TDATA3 0x7a3
+#define TINFO 0x7a4
+#define MODEL_TRIGGERS 8
+#define TRIGGER_MCONTROL UINT32_C(0x20000000)
+#define TRIGGER_MCONTROL6 UINT32_C(0x60000000)
+#define TRIGGER_DMODE UINT32_C(0x08000000)
+#define TRIGGER_DEBUG UINT32_C(0x00001044)
+#define TRIGGER_CHAIN UINT32_C(0x00000800)
+
+struct trigger_regs {
+	uint32_t control, address, filter, info;
+};
 
 struct model {
 	uint32_t dmi[128];
@@ -21,6 +36,10 @@ struct model {
 	bool error_after_store;
 	bool batch_busy_once;
 	bool batch_abstract_busy_once;
+	struct trigger_regs triggers[MODEL_TRIGGERS];
+	unsigned int trigger_count;
+	bool no_trigger_filter, reject_trigger_action, fail_trigger_address_once;
+	bool fail_step_request_once;
 	int fail_read, fail_write;
 };
 
@@ -91,6 +110,49 @@ static int model_read_many(void *ctx, const uint32_t *regs,
 	return 0;
 }
 
+static uint32_t model_csr_read(struct model *m, unsigned int reg)
+{
+	struct trigger_regs *trigger = &m->triggers[m->csr[TSELECT]];
+	switch (reg) {
+	case TDATA1: return trigger->control;
+	case TDATA2: return trigger->address;
+	case TDATA3: return trigger->filter;
+	case TINFO: return trigger->info;
+	default: return m->csr[reg];
+	}
+}
+
+static void model_csr_write(struct model *m, unsigned int reg, uint32_t value)
+{
+	struct trigger_regs *trigger = &m->triggers[m->csr[TSELECT]];
+	switch (reg) {
+	case TSELECT:
+		m->csr[reg] = m->trigger_count ? value % m->trigger_count : 0;
+		break;
+	case TDATA1:
+		trigger->control = m->reject_trigger_action ? value & ~UINT32_C(0x1000) : value;
+		break;
+	case TDATA2:
+		assert(!(trigger->control & 7));
+		trigger->address = value;
+		break;
+	default:
+		m->csr[reg] = value;
+		break;
+	}
+}
+
+static bool model_execution_trigger(const struct model *m)
+{
+	for (unsigned int i = 0; i < m->trigger_count; ++i) {
+		const struct trigger_regs *trigger = &m->triggers[i];
+		uint32_t flags = TRIGGER_DMODE | TRIGGER_DEBUG;
+		if ((trigger->control & flags) == flags && trigger->address == m->csr[AGRV2K_CSR_DPC])
+			return true;
+	}
+	return false;
+}
+
 static void run_progbuf(struct model *m)
 {
 	if (m->progbuf_exception) {
@@ -113,9 +175,13 @@ static void run_progbuf(struct model *m)
 		store(m, m->gpr[rs1], 1U << funct3, m->gpr[rs2]);
 	} else if (opcode == 0x73) {
 		unsigned int csr = insn >> 20;
-		uint32_t old = m->csr[csr];
+		if (csr == TDATA3 && m->no_trigger_filter) {
+			m->dmi[AGRV2K_ABSTRACTCS] |= 3U << 8;
+			return;
+		}
+		uint32_t old = model_csr_read(m, csr);
 		if (funct3 == 1)
-			m->csr[csr] = m->gpr[rs1];
+			model_csr_write(m, csr, m->gpr[rs1]);
 		else
 			assert(funct3 == 2 && rs1 == 0);
 		if (rd)
@@ -134,16 +200,19 @@ static void abstract_command(struct model *m, uint32_t command)
 	assert(!m->running);
 	if (command & (1U << 17)) {
 		unsigned int reg = command & 0xffff;
-		if (reg < 4096 && m->reject_csr) {
+		if ((reg < 4096 && m->reject_csr) || (reg == TDATA3 && m->no_trigger_filter)) {
 			m->dmi[AGRV2K_ABSTRACTCS] |= 2U << 8;
 			return;
 		}
 		assert(reg < 4096 || (reg >= 0x1000 && reg < 0x1020));
-		uint32_t *value = reg < 4096 ? &m->csr[reg] : &m->gpr[reg - 0x1000];
-		if (command & (1U << 16))
-			*value = m->dmi[AGRV2K_DATA0];
-		else
-			m->dmi[AGRV2K_DATA0] = *value;
+		if (command & (1U << 16)) {
+			if (reg < 4096)
+				model_csr_write(m, reg, m->dmi[AGRV2K_DATA0]);
+			else
+				m->gpr[reg - 0x1000] = m->dmi[AGRV2K_DATA0];
+		} else {
+			m->dmi[AGRV2K_DATA0] = reg < 4096 ? model_csr_read(m, reg) : m->gpr[reg - 0x1000];
+		}
 		m->gpr[0] = 0;
 	}
 	if (command & (1U << 18))
@@ -172,10 +241,20 @@ static int model_write(void *ctx, uint32_t reg, uint32_t value)
 		}
 		m->resume_ack = value & AGRV2K_RESUMEREQ;
 		if (m->resume_ack) {
-			m->running = !(m->csr[AGRV2K_CSR_DCSR] & 4);
-			if (!m->running) {
+			if (m->fail_step_request_once && (m->csr[AGRV2K_CSR_DCSR] & 4)) {
+				m->fail_step_request_once = false;
+				m->running = true;
+				return -1;
+			}
+			if (model_execution_trigger(m)) {
+				m->running = false;
+				m->csr[AGRV2K_CSR_DCSR] = (m->csr[AGRV2K_CSR_DCSR] & ~0x1c0U) | (2U << 6);
+			} else if (m->csr[AGRV2K_CSR_DCSR] & 4) {
+				m->running = false;
 				m->csr[AGRV2K_CSR_DPC] += 4;
 				m->csr[AGRV2K_CSR_DCSR] = (m->csr[AGRV2K_CSR_DCSR] & ~0x1c0U) | (4U << 6);
+			} else {
+				m->running = true;
 			}
 		}
 	} else if (reg == AGRV2K_ABSTRACTCS) {
@@ -183,6 +262,10 @@ static int model_write(void *ctx, uint32_t reg, uint32_t value)
 		return 0;
 	} else if (reg == AGRV2K_COMMAND) {
 		abstract_command(m, value);
+		if (m->fail_trigger_address_once && (value & 0x3ffffU) == (0x30000U | TDATA2)) {
+			m->fail_trigger_address_once = false;
+			return -1;
+		}
 	} else if (reg == AGRV2K_SBCS) {
 		assert(!m->busy_sba);
 		uint32_t fixed = m->dmi[reg] & UINT32_C(0xe0000fff);
@@ -513,6 +596,101 @@ static void check_gpr_context(void)
 	assert(m.commands == before);
 }
 
+static void check_trigger_lifecycle(void)
+{
+	struct model m;
+	struct agrv2k_dm dm = make_dm(&m);
+	assert(agrv2k_dm_examine(&dm) == 0);
+	struct agrv2k_trigger slots[AGRV2K_MAX_TRIGGERS] = {0};
+	m.trigger_count = 8;
+	m.csr[TSELECT] = 3;
+	m.triggers[0] = (struct trigger_regs){TRIGGER_MCONTROL | TRIGGER_DMODE | TRIGGER_DEBUG,
+		UINT32_C(0x80003000), 0, 0};
+	m.triggers[1].control = TRIGGER_MCONTROL | TRIGGER_CHAIN;
+	m.triggers[2].control = TRIGGER_MCONTROL;
+	m.triggers[3] = (struct trigger_regs){.control = TRIGGER_MCONTROL, .filter = 1};
+	m.triggers[4] = (struct trigger_regs){.control = TRIGGER_MCONTROL6, .address = 0x40};
+	m.triggers[5] = (struct trigger_regs){.control = UINT32_C(0xf0000000), .info = 1U << 2};
+	struct trigger_regs before[MODEL_TRIGGERS];
+	memcpy(before, m.triggers, sizeof(before));
+	const uint32_t pc = UINT32_C(0x80004002);
+	unsigned int index, other;
+	assert(agrv2k_dm_trigger_add(&dm, slots, pc, &index) == 0 && index == 4);
+	assert(m.triggers[index].control == (TRIGGER_MCONTROL6 | TRIGGER_DMODE | TRIGGER_DEBUG));
+	assert(agrv2k_dm_trigger_add(&dm, slots, pc + 8, &other) == 0 && other == 5);
+	assert(m.triggers[other].control == (TRIGGER_MCONTROL | TRIGGER_DMODE | TRIGGER_DEBUG));
+	assert(m.csr[TSELECT] == 3 && !memcmp(m.triggers, before, index * sizeof(before[0])));
+	m.csr[AGRV2K_CSR_DPC] = pc;
+	assert(agrv2k_dm_resume(&dm, false) == 0 && !m.running);
+	assert(((m.csr[AGRV2K_CSR_DCSR] >> 6) & 7) == 2);
+	assert(agrv2k_dm_trigger_step(&dm, index, &slots[index]) == 0);
+	assert(((m.csr[AGRV2K_CSR_DCSR] >> 6) & 7) == 4 && m.csr[AGRV2K_CSR_DPC] == pc + 4);
+	assert(m.triggers[index].control == slots[index].control && m.csr[TSELECT] == 3);
+	assert(agrv2k_dm_resume(&dm, false) == 0 && m.running);
+	assert(agrv2k_dm_halt(&dm) == 0);
+	assert(agrv2k_dm_trigger_remove(&dm, index, &slots[index]) == 0 && !slots[index].control);
+	assert(agrv2k_dm_trigger_remove(&dm, other, &slots[other]) == 0 && !slots[other].control);
+	assert(!memcmp(m.triggers, before, sizeof(before)) && m.csr[TSELECT] == 3);
+	assert(!m.memory_writes && !dm.trigger_state_unknown);
+}
+
+static void check_trigger_rollback(void)
+{
+	struct model m;
+	struct agrv2k_dm dm = make_dm(&m);
+	assert(agrv2k_dm_examine(&dm) == 0);
+	struct agrv2k_trigger slots[AGRV2K_MAX_TRIGGERS] = {0};
+	m.trigger_count = 2;
+	m.csr[TSELECT] = 1;
+	m.triggers[0] = (struct trigger_regs){TRIGGER_MCONTROL, 0x20, 0, 0};
+	m.triggers[1].control = TRIGGER_MCONTROL | TRIGGER_DMODE | TRIGGER_DEBUG;
+	const uint32_t pc = SRAM_BASE + 0x100;
+	unsigned int index;
+	m.reject_trigger_action = true;
+	assert(agrv2k_dm_trigger_add(&dm, slots, pc, &index) == AGRV2K_DM_UNSUPPORTED);
+	assert(!slots[0].control && !dm.trigger_state_unknown);
+	assert(m.triggers[0].control == TRIGGER_MCONTROL && m.triggers[0].address == 0x20 && m.csr[TSELECT] == 1);
+	m.reject_trigger_action = false;
+	m.fail_trigger_address_once = true;
+	assert(agrv2k_dm_trigger_add(&dm, slots, pc, &index) == AGRV2K_DM_IO);
+	assert(!slots[0].control && !dm.trigger_state_unknown);
+	assert(m.triggers[0].control == TRIGGER_MCONTROL && m.triggers[0].address == 0x20 && m.csr[TSELECT] == 1);
+	assert(agrv2k_dm_trigger_add(&dm, slots, pc, &index) == 0 && index == 0);
+	assert(agrv2k_dm_trigger_add(&dm, slots, pc + 4, &index) == AGRV2K_DM_UNSUPPORTED);
+	assert(m.csr[TSELECT] == 1 && m.triggers[0].address == pc);
+	m.csr[AGRV2K_CSR_DPC] = pc;
+	m.fail_step_request_once = true;
+	assert(agrv2k_dm_trigger_step(&dm, 0, &slots[0]) == AGRV2K_DM_IO);
+	assert(!dm.trigger_state_unknown && !m.running && m.csr[AGRV2K_CSR_DPC] == pc);
+	assert(m.triggers[0].control == slots[0].control && m.csr[TSELECT] == 1);
+	/* A changed slot is no longer ours to restore. */
+	m.triggers[0].address = pc + 4;
+	assert(agrv2k_dm_trigger_remove(&dm, 0, &slots[0]) == AGRV2K_DM_COMMAND_ERROR);
+	assert(slots[0].control && m.triggers[0].address == pc + 4 && m.csr[TSELECT] == 1);
+	m.triggers[0].address = pc;
+	m.fail_step_request_once = true;
+	m.stall_halt = true;
+	assert(agrv2k_dm_trigger_step(&dm, 0, &slots[0]) == AGRV2K_DM_IO);
+	assert(dm.trigger_state_unknown && m.running && !(m.triggers[0].control & 4));
+}
+
+static void check_trigger_progbuf(void)
+{
+	struct model m;
+	struct agrv2k_dm dm = make_dm(&m);
+	assert(agrv2k_dm_examine(&dm) == 0);
+	struct agrv2k_trigger slots[AGRV2K_MAX_TRIGGERS] = {0};
+	unsigned int index;
+	assert(agrv2k_dm_trigger_add(&dm, slots, SRAM_BASE, &index) == AGRV2K_DM_UNSUPPORTED);
+	m.trigger_count = 1;
+	m.triggers[0].control = TRIGGER_MCONTROL;
+	m.reject_csr = true;
+	m.no_trigger_filter = true;
+	uint32_t s0 = m.gpr[8];
+	assert(agrv2k_dm_trigger_add(&dm, slots, SRAM_BASE, &index) == 0 && index == 0 && m.gpr[8] == s0);
+	assert(agrv2k_dm_trigger_remove(&dm, index, &slots[index]) == 0 && m.gpr[8] == s0);
+}
+
 int main(void)
 {
 	check_probe();
@@ -525,6 +703,9 @@ int main(void)
 	check_burst();
 	check_write_burst();
 	check_gpr_context();
-	puts("AGRV2K_DM_CONTRACTS_PASS groups=10");
+	check_trigger_lifecycle();
+	check_trigger_rollback();
+	check_trigger_progbuf();
+	puts("AGRV2K_DM_CONTRACTS_PASS groups=13");
 	return 0;
 }

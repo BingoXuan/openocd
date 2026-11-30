@@ -47,9 +47,15 @@ buffer operations; resume issues data/instruction fences before execution.
 There is no automatic retry through a second method after an issued SBA
 transaction fails.
 
-**This is not a replacement for the full upstream RISC-V target.** Hardware
-triggers, software breakpoints, FPU registers, SMP, virtual memory,
-semihosting are not implemented. SRAM algorithm execution is available for
+AGRV2K hardware execution breakpoints use available RV32 `mcontrol` or
+`mcontrol6` triggers. Halt the hart before adding or removing one. Use
+`bp ADDRESS SIZE hw` in OpenOCD or `hbreak SYMBOL` in GDB. The target restores
+the original contents of claimed slots when removing breakpoints. OpenOCD
+single-steps past a managed breakpoint when continuing from its hit.
+Software breakpoints and data watchpoints return an unsupported error.
+
+FPU registers, SMP, virtual memory and semihosting are outside this
+implementation. SRAM algorithm execution is available for
 the isolated Flash and CRC loaders. GDB interoperability and board-specific acceptance are separate from the
 source and model checks documented below.
 

@@ -53,6 +53,13 @@ enum agrv2k_dm_register {
 #define AGRV2K_CSR_DCSR 0x7b0
 #define AGRV2K_CSR_DPC 0x7b1
 #define AGRV2K_GPR_BASE 0x1000
+#define AGRV2K_MAX_TRIGGERS 16
+
+struct agrv2k_trigger {
+	/* A nonzero control word reserves this slot until its old state is restored. */
+	uint32_t control, address;
+	uint32_t saved_control, saved_address;
+};
 
 struct agrv2k_dm_transfer {
 	uint32_t reg;
@@ -82,6 +89,7 @@ struct agrv2k_dm {
 	unsigned int progbuf_words;
 	unsigned int last_cmderr;
 	bool impebreak;
+	bool trigger_state_unknown;
 	uint32_t sbcs;
 };
 
@@ -96,6 +104,12 @@ int agrv2k_dm_reg_read(struct agrv2k_dm *dm, uint32_t regno, uint32_t *value);
 int agrv2k_dm_reg_write(struct agrv2k_dm *dm, uint32_t regno, uint32_t value);
 int agrv2k_dm_gpr_read(struct agrv2k_dm *dm, uint32_t mask, uint32_t values[32]);
 int agrv2k_dm_gpr_write(struct agrv2k_dm *dm, uint32_t mask, const uint32_t values[32]);
+int agrv2k_dm_trigger_add(struct agrv2k_dm *dm, struct agrv2k_trigger slots[AGRV2K_MAX_TRIGGERS],
+		uint32_t address, unsigned int *index);
+int agrv2k_dm_trigger_enable(struct agrv2k_dm *dm, unsigned int index,
+		const struct agrv2k_trigger *trigger, bool enable);
+int agrv2k_dm_trigger_remove(struct agrv2k_dm *dm, unsigned int index, struct agrv2k_trigger *trigger);
+int agrv2k_dm_trigger_step(struct agrv2k_dm *dm, unsigned int index, const struct agrv2k_trigger *trigger);
 int agrv2k_dm_read_memory(struct agrv2k_dm *dm, uint32_t address,
 		unsigned int size, uint32_t count, uint8_t *buffer);
 int agrv2k_dm_write_memory(struct agrv2k_dm *dm, uint32_t address,
