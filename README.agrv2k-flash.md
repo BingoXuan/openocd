@@ -35,7 +35,36 @@ override `AGRV2K_WORK_AREA` and `AGRV2K_WORK_AREA_SIZE` before loading the
 profile if it uses a different DMA layout. The controller commits a final
 partial page when FastProgram closes.
 
-## Programming
+## Complete Leego release
+
+Factory programming clears the entire 1 MiB main Flash, including Leego
+storage. Use a complete, board-matched `release.bin` with exactly three AGM
+records: MCU, CPLD startup data and 128 option bytes. VF407 and Coreboard can
+report the same silicon ID, so select the release for the particular board.
+Set the board to boot from Flash.
+
+```sh
+openocd -c "set AGRV2K_FLASH_WRITABLE_SIZE 0x100000" \
+  -f board/agm/agm32_vf407-cmsis-dap.cfg -c init \
+  -c "agrv2k factory_program agrv2k.flash release.bin" -c shutdown
+```
+
+Pass the SHA-256 from `artifact.sha256` in the release manifest as the final
+argument to require a matching file. Paths with spaces can be enclosed in
+Tcl braces. The same command supports the CH347 SWD board profile.
+
+The command validates the container and startup pointers before erasing. It
+applies the option bytes first, preserving oscillator settings omitted by the
+release and checking the effective read/write protection after reset. It
+then erases the main bank, writes CPLD and MCU, verifies both images, the
+option bytes and blank storage, and resets into Flash. The firmware's own
+health check is the startup acceptance criterion. After an interrupted erase
+or write, reconnect and start the complete release command again.
+
+See the [AGM initial programming reference](https://www.agmcn.com/doc/6819.html)
+for the three areas involved in factory programming.
+
+## Raw MCU image programming
 
 Use the CMSIS-DAP profile for the AGM probe:
 
@@ -61,10 +90,11 @@ Reset the board after programming a new firmware image.
 
 The board profile registers only the configured writable prefix of the
 1 MiB main Flash at `0x80000000`. Its VF407 default is `0xe7000` bytes;
-set `AGRV2K_FLASH_WRITABLE_SIZE` before loading the profile to use a smaller
-application partition, such as `0xde000` for the current coreboard layout.
-No option-byte programming or direct CPLD JTAG configuration is implemented.
-Factory `combined.bin` containers must be decoded into addressed payloads.
+set `AGRV2K_FLASH_WRITABLE_SIZE` before loading the profile to match the
+application partition. Current Leego VF407 and Coreboard builds both use
+`0xe5000` for the MCU partition and `0x800e7000` for CPLD startup data.
+The raw image commands address main Flash. Use the complete-release command
+for the three-record factory container and its option bytes.
 
 ## Checks
 

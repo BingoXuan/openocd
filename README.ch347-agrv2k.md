@@ -111,9 +111,10 @@ The profile describes 1 MiB main Flash at `0x80000000`, 4096-byte sectors,
 4-byte words, and controller `0x40001000`. A native `agrv2k` NOR driver
 programs through an SRAM loader. The explicit Tcl procedures
 `agrv2k_flash_erase ADDRESS LENGTH` and `agrv2k_flash_program FILE.bin ADDRESS`
-remain available; program does not erase first and verifies successful writes.
-No option bytes are written. See [AGRV2K main Flash](README.agrv2k-flash.md)
-for native commands, working-area requirements and validation interfaces.
+remain available for raw main-Flash programming. For a complete Leego release,
+`agrv2k factory_program` applies the option bytes and erases the full main bank.
+See [AGRV2K main Flash](README.agrv2k-flash.md) for both command forms and
+working-area requirements.
 
 The writable prefix defaults to 0xe7000 bytes to preserve the current Leego
 CPLD startup tail. Actual board contents/layout must be read and backed up
